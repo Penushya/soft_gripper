@@ -1,0 +1,190 @@
+const int pressurePin = A0;
+const int enA         = 5;    // PWM output
+const int in1         = 3;
+const int in2         = 2;
+
+const float Vsupply = 5.0;
+const int ADC_MAX = 1023;
+
+// --- Safety / setpoints ---
+float setpoint_kPa = 75.0;   // target pressure for grip (change as needed)
+const float MAX_PRESSURE_KPA = 85;  // absolute clamp
+const float MIN_PRESSURE_KPA = 0.0;
+
+// --- PID parameters (start conservative) ---
+float Kp = 6.0;     // proportional gain
+float Ki = 0.8;     // integral gain  (units: output/second per kPa)
+float Kd = 1.2;     // derivative gain
+
+// sample time
+const unsigned long sampleTime_ms = 200; // 5 Hz same as original delay
+
+// output limits (PWM)
+const int OUTPUT_MIN = 0;
+const int OUTPUT_MAX = 255;
+
+// anti-windup limits for integral term (in same units as PWM output)
+const float integral_min = -200.0;
+const float integral_max = 200.0;
+
+// For derivative filtering (simple low-pass to avoid spike)
+float lastError = 0.0;
+float integralTerm = 0.0;
+float lastFilteredDerivative = 0.0;
+const float derivativeFilterTau = 0.05; // smoothing factor (0..1). Smaller = more smoothing
+
+// For smoothing measured pressure (exponential smoothing)
+float smoothedPressure = 0.0;
+const float pressureSmoothAlpha = 0.25; // 0..1 higher = faster response
+
+// For startup soft ramp
+const unsigned long rampTimeMs = 2000; // ramp PWM over 2 seconds when command increases
+int lastOutput = 0;
+unsigned long rampStartTime = 0;
+bool ramping = false;
+
+unsigned long lastSampleTime = 0;
+
+void setup() {
+  pinMode(enA, OUTPUT);
+  pinMode(in1, OUTPUT);
+  pinMode(in2, OUTPUT);
+
+  digitalWrite(in1, HIGH);
+  digitalWrite(in2, LOW);
+  analogWrite(enA, 0);
+
+  Serial.begin(115200);
+  // Wait a short while to let serial attach
+  delay(50);
+
+  // initialize smoothing with a first raw read
+  int raw0 = analogRead(pressurePin);
+  float v0 = raw0 * (Vsupply / float(ADC_MAX));
+  smoothedPressure = mpxVoltageToKPa(v0 / Vsupply); // note: pass normalized voltage fraction
+  lastSampleTime = millis();
+}
+
+// Convert MPX5100 transfer function
+// The original used: pressure_kPa = (voltage / Vsupply - 0.04) / 0.009
+// Here we pass voltageFraction = voltage / Vsupply
+float mpxVoltageToKPa(float voltageFraction) {
+  // Protect against negative or too-small values
+  float p = (voltageFraction - 0.04) / 0.009;
+  // clamp
+  if (p < MIN_PRESSURE_KPA) p = MIN_PRESSURE_KPA;
+  if (p > MAX_PRESSURE_KPA) p = MAX_PRESSURE_KPA;
+  return p;
+}
+
+void loop() {
+  unsigned long now = millis();
+  if (now - lastSampleTime < sampleTime_ms) {
+    // do nothing; keeps update rate ~ sampleTime
+    return;
+  }
+  float dt = (now - lastSampleTime) / 1000.0;
+  lastSampleTime = now;
+
+  // --- Read & smooth pressure ---
+  int raw = analogRead(pressurePin);
+  float voltage = raw * (Vsupply / float(ADC_MAX));
+  float measuredPressure = mpxVoltageToKPa(voltage / Vsupply); // kPa
+
+  // Exponential smoothing (low-pass) to reduce sensor noise
+  smoothedPressure = (pressureSmoothAlpha * measuredPressure) + (1.0 - pressureSmoothAlpha) * smoothedPressure;
+
+  // --- Safety clamp ---
+  if (smoothedPressure > MAX_PRESSURE_KPA) {
+    smoothedPressure = MAX_PRESSURE_KPA;
+  } else if (smoothedPressure < MIN_PRESSURE_KPA) {
+    smoothedPressure = MIN_PRESSURE_KPA;
+  }
+
+  // --- Compute PID ---
+  float error = setpoint_kPa - smoothedPressure;
+
+  // Proportional
+  float Pout = Kp * error;
+
+  // Integral (trapezoidal integration)
+  integralTerm += Ki * error * dt;
+  // Anti-windup clamp
+  if (integralTerm > integral_max) integralTerm = integral_max;
+  if (integralTerm < integral_min) integralTerm = integral_min;
+  float Iout = integralTerm;
+
+  // Derivative (filtered derivative of error)
+  float rawDerivative = 0.0;
+  if (dt > 0.0) rawDerivative = (error - lastError) / dt;
+  // simple low-pass filter for derivative
+  float alpha = derivativeFilterTau / (derivativeFilterTau + dt);
+  float filteredDerivative = alpha * lastFilteredDerivative + (1 - alpha) * rawDerivative;
+  lastFilteredDerivative = filteredDerivative;
+  float Dout = Kd * filteredDerivative;
+
+  lastError = error;
+
+  // PID output (note: may be outside 0-255 until clamped)
+  float pidOutput = Pout + Iout + Dout;
+
+  // Map or clamp to PWM output range
+  int pwm = int(constrain(pidOutput, OUTPUT_MIN, OUTPUT_MAX));
+
+  // Soft ramping: prevent abrupt jumps (gentle increases)
+  int commandedPWM = pwm;
+  if (abs(commandedPWM - lastOutput) > 10) {
+    // start ramp if large change and ramping not in progress
+    if (!ramping) {
+      ramping = true;
+      rampStartTime = now;
+    }
+  }
+
+  if (ramping) {
+    float rampProgress = float(now - rampStartTime) / float(max(rampTimeMs, 1UL));
+    if (rampProgress >= 1.0) {
+      lastOutput = commandedPWM;
+      ramping = false;
+    } else {
+      // linear ramp from lastOutput towards commandedPWM
+      int start = lastOutput;
+      int target = commandedPWM;
+      int ramped = start + int((target - start) * rampProgress);
+      lastOutput = ramped;
+    }
+  } else {
+    lastOutput = commandedPWM;
+  }
+
+  // Write PWM to actuator
+  analogWrite(enA, lastOutput);
+
+  // Keep motor direction pins consistent (modify if you need reverse)
+  digitalWrite(in1, HIGH);
+  digitalWrite(in2, LOW);
+
+  // --- Safety: if pressure exceeds a very high emergency threshold, cut output ---
+  const float EMERGENCY_PRESSURE = 87.0; // kPa, tune as needed
+  if (smoothedPressure >= EMERGENCY_PRESSURE) {
+    analogWrite(enA, 0);
+    // optional: set flags, blink LED, or notify operator
+    Serial.println(F("ERROR: Emergency pressure exceeded! Output cut."));
+  }
+
+  // ========== Serial Plotter friendly output ==========
+  // keep only a single line per sample so Serial Plotter shows clean traces
+  // Format: "P:xx.x SP:yy.y PWM:zzz E:err"
+  Serial.print(F("P: "));
+  Serial.print(smoothedPressure, 2);
+  Serial.print(F(" SP: "));
+  Serial.print(setpoint_kPa, 2);
+  Serial.print(F(" PWM: "));
+  Serial.print(lastOutput);
+  Serial.print(F(" err: "));
+  Serial.println(error, 3);
+
+  // ===================================================
+
+  // loop will wait until next sampleTime via millis check
+}
